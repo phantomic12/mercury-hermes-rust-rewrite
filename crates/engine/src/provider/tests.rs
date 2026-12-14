@@ -774,6 +774,7 @@ fn anthropic_disconnect_and_limit_never_dispatch_tools() {
 async fn http_and_in_stream_errors_redact_configured_credentials() {
     for (path, router) in [
         ("/v1/chat/completions", Router::new().route("/v1/chat/completions", post(|| async { (StatusCode::UNAUTHORIZED, Json(json!({"error":{"message":"Invalid unit-test-secret"}}))) }))),
+        ("/v1/chat/completions", Router::new().route("/v1/chat/completions", post(|| async { (StatusCode::FORBIDDEN, "plain upstream unit-test-secret") }))),
         ("/v1/chat/completions", Router::new().route("/v1/chat/completions", post(|| async { sse("data: {\"error\":{\"code\":429,\"message\":\"Limited unit-test-secret\"}}\n\n") }))),
         ("/v1/chat/completions", Router::new().route("/v1/chat/completions", post(|| async { sse("event: error\ndata: {\"message\":\"Failed unit-test-secret\"}\n\n") }))),
         ("/v1/messages", Router::new().route("/v1/messages", post(|| async { sse("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded unit-test-secret\"}}\n\n") }))),
@@ -786,6 +787,90 @@ async fn http_and_in_stream_errors_redact_configured_credentials() {
         assert!(!error.contains("unit-test-secret"));
         server.abort();
     }
+}
+
+#[test]
+fn upstream_error_parts_expose_code_message_and_bounded_body_previews() {
+    let body = json!({"error":{"code":"insufficient_balance","message":"Insufficient account balance","type":"api_error"}});
+    assert_eq!(
+        upstream_error_parts(&body),
+        (Some("Insufficient account balance"), Some("insufficient_balance"))
+    );
+    assert_eq!(
+        with_upstream_code("Insufficient account balance", Some("insufficient_balance")),
+        "Insufficient account balance (upstream code: insufficient_balance)"
+    );
+    assert_eq!(with_upstream_code("plain failure", None), "plain failure");
+    assert_eq!(upstream_error_parts(&json!("stream refused")), (Some("stream refused"), None));
+    assert_eq!(upstream_error_parts(&json!({"detail":"detail reason"})), (Some("detail reason"), None));
+    assert_eq!(error_body_preview(b""), None);
+    assert_eq!(error_body_preview(b" \n\t"), None);
+    assert_eq!(error_body_preview(b"<html>\nerror body</html>").as_deref(), Some("<html> error body</html>"));
+    let exact = "x".repeat(180);
+    assert_eq!(error_body_preview(exact.as_bytes()).as_deref(), Some(exact.as_str()));
+    let long = "x".repeat(181);
+    let preview = error_body_preview(long.as_bytes()).unwrap();
+    assert!(preview.ends_with('…'));
+    assert_eq!(preview.chars().count(), 181);
+}
+
+#[tokio::test]
+async fn http_error_surfaces_balance_code_message_and_classifies_quota() {
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error":{"code":"insufficient_balance","message":"Insufficient account balance","type":"api_error"}})),
+            )
+        }),
+    );
+    let (base, server) = serve(router).await;
+    let error = Provider::new(config(format!("{base}/v1")))
+        .unwrap()
+        .stream(user_messages(), |_| Ok(()))
+        .await
+        .unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("Insufficient account balance"), "{text}");
+    assert!(text.contains("upstream code: insufficient_balance"), "{text}");
+    assert!(!text.contains("Inference access denied"), "{text}");
+    assert_eq!(error.downcast_ref::<ProviderFailure>().unwrap().kind, FailureKind::Quota);
+    server.abort();
+}
+
+#[tokio::test]
+async fn stream_error_surfaces_balance_code_and_classifies_quota_before_api_error_type() {
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            sse("data: {\"error\":{\"code\":\"insufficient_balance\",\"message\":\"Insufficient account balance\",\"type\":\"api_error\"}}\n\n")
+        }),
+    );
+    let (base, server) = serve(router).await;
+    let error = Provider::new(config(format!("{base}/v1")))
+        .unwrap()
+        .stream(user_messages(), |_| Ok(()))
+        .await
+        .unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("Insufficient account balance"), "{text}");
+    assert!(text.contains("upstream code: insufficient_balance"), "{text}");
+    assert_eq!(error.downcast_ref::<ProviderFailure>().unwrap().kind, FailureKind::Quota);
+    server.abort();
+}
+
+#[test]
+fn model_key_required_classifies_as_authentication() {
+    assert_eq!(
+        classify_failure(
+            Some(StatusCode::FORBIDDEN),
+            &json!({"error":{"code":"model_api_key_required"}}),
+            "",
+            true,
+        ),
+        FailureKind::Authentication
+    );
 }
 
 #[tokio::test]
@@ -825,9 +910,9 @@ async fn http_error_supports_top_level_detail_and_non_json_access_hints() {
         .await
         .unwrap_err()
         .to_string();
-    assert!(error.contains("Inference access denied"));
-    assert!(error.contains("non-JSON error; content type: text/html"));
-    assert!(!error.contains("<html>"));
+    assert!(error.contains("upstream error body: <html>gateway response</html>"));
+    assert!(error.contains("content type: text/html"));
+    assert!(!error.contains("Inference access denied"));
     server.abort();
 }
 

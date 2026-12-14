@@ -1188,18 +1188,47 @@ pub(crate) fn is_overflow(error: &anyhow::Error) -> Option<bool> {
     error.downcast_ref::<ProviderFailure>().map(|failure| failure.kind == FailureKind::Overflow && !failure.committed)
 }
 
+fn upstream_error_parts(value: &Value) -> (Option<&str>, Option<&str>) {
+    let object = value.get("error").filter(|error| error.is_object());
+    let message = object
+        .and_then(|error| error.get("message").or_else(|| error.get("detail")).and_then(Value::as_str))
+        .or_else(|| value.get("error").and_then(Value::as_str))
+        .or_else(|| value.get("message").and_then(Value::as_str))
+        .or_else(|| value.get("detail").and_then(Value::as_str))
+        .or_else(|| value.as_str());
+    let code = object
+        .and_then(|error| error.get("code").or_else(|| error.get("type")).and_then(Value::as_str))
+        .or_else(|| value.get("code").or_else(|| value.get("type")).and_then(Value::as_str));
+    (message, code)
+}
+
+fn with_upstream_code(message: &str, code: Option<&str>) -> String {
+    match code {
+        Some(code) => format!("{message} (upstream code: {code})"),
+        None => message.into(),
+    }
+}
+
+fn error_body_preview(data: &[u8]) -> Option<String> {
+    let collapsed = String::from_utf8_lossy(data).split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let mut preview: String = collapsed.chars().take(180).collect();
+    if collapsed.chars().count() > 180 {
+        preview.push('…');
+    }
+    Some(preview)
+}
+
 fn provider_error(value: &Value) -> anyhow::Error {
-    let message = value
-        .get("message")
-        .and_then(Value::as_str)
-        .or_else(|| value["detail"].as_str())
-        .or_else(|| value.as_str())
-        .unwrap_or("Unknown provider error");
+    let (message, code) = upstream_error_parts(value);
+    let message = message.unwrap_or("Unknown provider error");
     let status = ["status", "status_code", "code"].into_iter()
         .find_map(|field| value[field].as_u64().or_else(|| value[field].as_str()?.parse().ok()))
         .and_then(|code| reqwest::StatusCode::from_u16(u16::try_from(code).ok()?).ok());
     let kind = classify_failure(status, value, message, true);
-    let mut failure = ProviderFailure::new(kind, format!("Provider stream error — {message}"));
+    let mut failure = ProviderFailure::new(kind, format!("Provider stream error — {}", with_upstream_code(message, code)));
     failure.status = status;
     failure.into()
 }
@@ -1216,8 +1245,8 @@ fn classify_failure(status: Option<reqwest::StatusCode>, value: &Value, message:
     if status == Some(401) { return Authentication; }
     // Command Code/OpenAI-style quota and entitlement codes.
     if status == Some(402) || has_code(&[
-        "insufficient_quota", "usage_limit_reached", "quota_exceeded", "billing_hard_limit_reached",
-        "payment_required", "insufficient_credits", "upgrade_required",
+        "insufficient_quota", "insufficient_balance", "usage_limit_reached", "quota_exceeded",
+        "billing_hard_limit_reached", "payment_required", "insufficient_credits", "upgrade_required",
     ]) {
         return Quota;
     }
@@ -1229,7 +1258,7 @@ fn classify_failure(status: Option<reqwest::StatusCode>, value: &Value, message:
     let normalized = message.to_ascii_lowercase();
     if authenticated && matches!(status, None | Some(400 | 403))
         && (has_code(&["authentication_error", "invalid_token", "invalid_api_key", "expired_token", "token_expired",
-            "invalid_access_token", "expired_access_token", "token_revoked"])
+            "invalid_access_token", "expired_access_token", "token_revoked", "model_api_key_required"])
             || ["invalid_token", "invalid token", "expired token", "token has expired", "invalid api key",
                 "invalid access token", "access token expired"].iter().any(|text| normalized.contains(text))) {
         return Authentication;
@@ -2945,15 +2974,7 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
         }
     }
     let value = serde_json::from_slice::<Value>(&data).ok();
-    let reason = value.as_ref().and_then(|value| {
-        value
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .or_else(|| value.pointer("/error/detail").and_then(Value::as_str))
-            .or_else(|| value.get("error").and_then(Value::as_str))
-            .or_else(|| value.get("message").and_then(Value::as_str))
-            .or_else(|| value.get("detail").and_then(Value::as_str))
-    });
+    let (reason, upstream_code) = value.as_ref().map(upstream_error_parts).unwrap_or((None, None));
     if kind.is_opencode_go()
         && let Some(error) = opencode_go_entitlement_error(status, reason, value.as_ref())
     {
@@ -2991,7 +3012,10 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
         failure.into()
     };
     if let Some(reason) = reason {
-        return failure(format!("Provider HTTP {status} — {reason}"));
+        return failure(format!("Provider HTTP {status} — {}", with_upstream_code(reason, upstream_code)));
+    }
+    if let Some(body) = error_body_preview(&data) {
+        return failure(format!("Provider HTTP {status} — upstream error body: {body} (content type: {content_type})"));
     }
     let hint = match status.as_u16() {
         401 => "Authentication rejected; sign in again or check this endpoint's API key",
@@ -3004,12 +3028,7 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
         500..=599 => "Provider or gateway is unavailable; try again shortly",
         _ => "Request failed; check provider settings and credentials",
     };
-    let format = if value.is_some() {
-        "JSON error without a message"
-    } else {
-        "non-JSON error"
-    };
-    failure(format!("Provider HTTP {status} — {hint} ({format}; content type: {content_type})"))
+    failure(format!("Provider HTTP {status} — {hint} (empty error body; content type: {content_type})"))
 }
 
 /// Command Code error codes that need more than a generic class: `upgrade_required` is quota
